@@ -17,6 +17,16 @@ import {
 import { db } from '../config/firebase'
 import { PRIVACY_POLICY_VERSION } from '../content/legalVersion'
 import { addAudit, customerActor } from '../lib/audit'
+import {
+  isOfferValidOn,
+  isPromoCurrent,
+  offerAppliesToService,
+  parseDurationMinutes,
+  parsePromotion,
+  slotsForMinutes,
+  type PromoOffer,
+  type Promotion,
+} from '../lib/promotions'
 
 export interface Barbero {
   id: string
@@ -130,12 +140,14 @@ export const MIN_LEAD_MINUTES = 30
  * Horarios libres ("HH:MM", cada 30 min) de un barbero en un día, según su
  * horario de trabajo y los horarios ya ocupados. Con `allowPast` (agenda desde
  * el panel) también se ofrecen las horas de hoy que ya pasaron y nadie tomó.
+ * Con `slotsNeeded` > 1 (citas de más de 30 min) solo se ofrecen las horas
+ * desde las que quedan libres esa cantidad de horarios seguidos.
  */
 export function buildTimeSlots(
   schedule: DaySchedule[],
   date: Date | null,
   bookedTimes: string[],
-  options: { allowPast?: boolean } = {},
+  options: { allowPast?: boolean; slotsNeeded?: number } = {},
 ): string[] {
   if (!date) return []
   const daySchedule = schedule[date.getDay()]
@@ -153,7 +165,9 @@ export function buildTimeSlots(
     allSlots.push(`${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`)
   }
 
-  let result = allSlots.filter((slot) => !bookedTimes.includes(slot))
+  const free = allSlots.filter((slot) => !bookedTimes.includes(slot))
+  const needed = Math.max(1, options.slotsNeeded ?? 1)
+  let result = free.filter((slot) => consecutiveSlots(slot, needed).every((t) => free.includes(t)))
 
   if (!options.allowPast && date.toDateString() === new Date().toDateString()) {
     const cutoff = new Date(Date.now() + MIN_LEAD_MINUTES * 60000)
@@ -161,6 +175,23 @@ export function buildTimeSlots(
   }
 
   return result
+}
+
+/** "19:00", 2 → ["19:00", "19:30"]: los horarios seguidos que ocupa una cita. */
+export function consecutiveSlots(start: string, count: number): string[] {
+  const [h = 0, m = 0] = start.split(':').map(Number)
+  const base = h * 60 + m
+  return Array.from({ length: Math.max(1, count) }, (_, i) => {
+    const minutes = base + i * 30
+    return `${String(Math.floor(minutes / 60)).padStart(2, '0')}:${String(minutes % 60).padStart(2, '0')}`
+  })
+}
+
+/** Hora en que termina una cita: "19:00" + 60 min → "20:00". */
+export function addMinutesToTime(time: string, minutes: number): string {
+  const [h = 0, m = 0] = time.split(':').map(Number)
+  const total = h * 60 + m + minutes
+  return `${String(Math.floor(total / 60) % 24).padStart(2, '0')}:${String(total % 60).padStart(2, '0')}`
 }
 
 /** Horario semanal del barbero (o el de por defecto si no tiene uno). */
@@ -373,6 +404,22 @@ export const useBookingStore = defineStore('booking', () => {
     (err) => console.error('No se pudieron cargar los productos', err),
   )
 
+  // Promociones activas (Admin → Promociones). Se usan para el pop-up de la
+  // web y para reservar con la promoción aplicada.
+  const promotions = ref<Promotion[]>([])
+  onSnapshot(
+    query(collection(db, 'promociones'), where('active', '==', true)),
+    (snapshot) => {
+      promotions.value = snapshot.docs
+        .map((d) => parsePromotion(d.id, d.data()))
+        .filter((p) => isPromoCurrent(p))
+    },
+    (err) => console.error('No se pudieron cargar las promociones', err),
+  )
+
+  // Promoción con la que se está reservando (se elige desde el pop-up).
+  const activePromo = ref<Promotion | null>(null)
+
   const selectedBarberoId = ref<string | null>(null)
   const selectedServiceId = ref<string | null>(null)
   const selectedDate = ref<Date | null>(null)
@@ -429,11 +476,92 @@ export const useBookingStore = defineStore('booking', () => {
     products.value.filter((p) => selectedProductIds.value.has(p.id)),
   )
 
-  const total = computed(() => {
-    const servicePrice = selectedService.value?.price ?? 0
-    const productsPrice = selectedProducts.value.reduce((sum, p) => sum + p.price, 0)
-    return servicePrice + productsPrice
+  // --- Promoción ------------------------------------------------------------
+  // El cliente elige cuáles ofertas de la promoción quiere (todas por defecto).
+  // Al servicio y día elegidos se aplican las ofertas que coincidan: la que
+  // cambia precio o cantidad (solo una) y todos los obsequios.
+  const selectedOfferIds = ref<Set<string>>(new Set())
+
+  const chosenOffers = computed<PromoOffer[]>(() =>
+    activePromo.value ? activePromo.value.offers.filter((o) => selectedOfferIds.value.has(o.id)) : [],
+  )
+
+  function toggleOffer(id: string) {
+    const set = new Set(selectedOfferIds.value)
+    if (set.has(id)) set.delete(id)
+    else set.add(id)
+    selectedOfferIds.value = set
+    // La hora elegida puede dejar de servir si cambia la duración.
+    selectedTime.value = null
+  }
+
+  // Con promoción solo se ofrecen los servicios a los que aplica alguna oferta
+  // elegida (si alguna aplica a todos, o ninguno coincide, se muestran todos).
+  const visibleServiceCategories = computed(() => {
+    const offers = chosenOffers.value
+    if (offers.length === 0 || offers.some((o) => o.serviceNames.length === 0)) return serviceCategories.value
+    const filtered = serviceCategories.value
+      .map((category) => ({
+        ...category,
+        items: category.items.filter((item) => offers.some((o) => offerAppliesToService(o, item.name))),
+      }))
+      .filter((category) => category.items.length > 0)
+    return filtered.length > 0 ? filtered : serviceCategories.value
   })
+
+  /** Ofertas elegidas que aplican a ese servicio (y a ese día, si se da). */
+  function offersFor(service: ServiceItem | null, date: Date | null): PromoOffer[] {
+    const promo = activePromo.value
+    if (!promo || !service) return []
+    return chosenOffers.value.filter(
+      (o) => offerAppliesToService(o, service.name) && (!date || isOfferValidOn(promo, o, date)),
+    )
+  }
+
+  function mainOfferOf(offers: PromoOffer[]): PromoOffer | null {
+    return offers.find((o) => o.promoPrice !== null || o.quantity > 1) ?? null
+  }
+
+  /** Cómo queda un servicio con la promoción (para la lista de servicios). */
+  function promoPreviewFor(service: ServiceItem): { price: number; regularPrice: number; quantity: number } | null {
+    const main = mainOfferOf(offersFor(service, null))
+    if (!main) return null
+    const regular = service.price * main.quantity
+    return { price: main.promoPrice ?? regular, regularPrice: regular, quantity: main.quantity }
+  }
+
+  const appliedOffers = computed(() => offersFor(selectedService.value, selectedDate.value))
+  const isPromoApplied = computed(() => appliedOffers.value.length > 0)
+  const mainOffer = computed(() => mainOfferOf(appliedOffers.value))
+  const quantity = computed(() => mainOffer.value?.quantity ?? 1)
+  const regularPrice = computed(() => (selectedService.value?.price ?? 0) * quantity.value)
+  const servicePrice = computed(() => mainOffer.value?.promoPrice ?? regularPrice.value)
+  const promoGifts = computed(() => appliedOffers.value.filter((o) => o.gift).map((o) => o.gift))
+
+  /** Tiempo total: servicio × cantidad + lo que sumen los obsequios. */
+  const durationMinutes = computed(() => {
+    const service = selectedService.value
+    if (!service) return 30
+    const extra = appliedOffers.value.reduce((sum, o) => sum + o.giftMinutes, 0)
+    return parseDurationMinutes(service.duration) * quantity.value + extra
+  })
+
+  // Las citas con promoción ocupan los horarios seguidos que sume su tiempo;
+  // las normales siguen ocupando un solo horario, como siempre.
+  const slotsNeeded = computed(() => (isPromoApplied.value ? slotsForMinutes(durationMinutes.value) : 1))
+
+  const total = computed(() => {
+    const productsPrice = selectedProducts.value.reduce((sum, p) => sum + p.price, 0)
+    return servicePrice.value + productsPrice
+  })
+
+  /** Días en que se puede reservar con la promoción activa. */
+  function isDateAllowedByPromo(date: Date): boolean {
+    const promo = activePromo.value
+    if (!promo || chosenOffers.value.length === 0) return true
+    if (selectedService.value) return offersFor(selectedService.value, date).length > 0
+    return chosenOffers.value.some((o) => isOfferValidOn(promo, o, date))
+  }
 
   const isFechaValid = computed(() => !!selectedDate.value && !!selectedTime.value)
   // Mismos límites que valida firestore.rules para las citas.
@@ -495,6 +623,25 @@ export const useBookingStore = defineStore('booking', () => {
   }
 
   async function open() {
+    activePromo.value = null
+    await openModal()
+  }
+
+  /** Abre la reserva con una promoción aplicada (desde el pop-up). */
+  async function openWithPromo(promo: Promotion) {
+    activePromo.value = promo
+    selectedOfferIds.value = new Set(promo.offers.map((o) => o.id))
+    await openModal()
+  }
+
+  /** "Reservar sin promoción": vuelve a mostrar todos los servicios y días. */
+  function clearPromo() {
+    activePromo.value = null
+    selectedOfferIds.value = new Set()
+    selectedTime.value = null
+  }
+
+  async function openModal() {
     isOpen.value = true
     isConfirmed.value = false
     submitError.value = null
@@ -623,7 +770,8 @@ export const useBookingStore = defineStore('booking', () => {
     const time = selectedTime.value
     const barbero = selectedBarbero.value
     const service = selectedService.value
-    const slotId = getSlotId(barbero.id, dateStr, time)
+    // Citas con promoción de más de 30 min ocupan varios horarios seguidos.
+    const slotTimes = consecutiveSlots(time, slotsNeeded.value)
 
     // La cita y su horario se guardan en UN solo lote atómico: o se guardan
     // las dos o ninguna. Las reglas de Firestore validan que coincidan y que el
@@ -631,25 +779,43 @@ export const useBookingStore = defineStore('booking', () => {
     // ni se producen reservas dobles.
     const citaRef = doc(collection(db, 'citas'))
     const chosenProducts = selectedProducts.value
+    // La promoción solo se guarda si de verdad aplica a este servicio y día.
+    const promo = isPromoApplied.value ? activePromo.value : null
+    const gifts = promoGifts.value.join(' + ').slice(0, 200)
+    const promoFields = promo
+      ? {
+          promoId: promo.id,
+          promoTitle: promo.title.slice(0, 80),
+          promoGift: gifts,
+          promoOfferIndex: mainOffer.value ? promo.offers.findIndex((o) => o.id === mainOffer.value!.id) : -1,
+          regularPrice: regularPrice.value,
+          quantity: quantity.value,
+          durationMinutes: durationMinutes.value,
+          slotTimes,
+        }
+      : {}
     const batch = writeBatch(db)
     // Cada producto elegido descuenta 1 unidad de stock en el mismo lote.
     for (const product of chosenProducts) {
       batch.update(doc(db, 'productos', product.id), { stock: increment(-1), stockCitaId: citaRef.id })
     }
-    batch.set(doc(db, 'disponibilidad', slotId), {
-      barberoId: barbero.id,
-      date: dateStr,
-      time,
-      status: 'pendiente',
-      citaId: citaRef.id,
-    })
+    for (const slotTime of slotTimes) {
+      batch.set(doc(db, 'disponibilidad', getSlotId(barbero.id, dateStr, slotTime)), {
+        barberoId: barbero.id,
+        date: dateStr,
+        time: slotTime,
+        status: 'pendiente',
+        citaId: citaRef.id,
+      })
+    }
     batch.set(citaRef, {
       barberoId: barbero.id,
       barberoName: barbero.name,
       serviceId: service.id,
       serviceName: service.name,
       serviceDuration: service.duration,
-      servicePrice: service.price,
+      servicePrice: servicePrice.value,
+      ...promoFields,
       products: chosenProducts.map((p) => ({ id: p.id, name: p.name, price: p.price })),
       productIds: chosenProducts.map((p) => p.id),
       total: total.value,
@@ -678,6 +844,16 @@ export const useBookingStore = defineStore('booking', () => {
         time,
         total: total.value,
         products: chosenProducts.map((p) => p.name),
+        ...(promo
+          ? {
+              promo: promo.title,
+              promoGift: gifts,
+              quantity: quantity.value,
+              regularPrice: regularPrice.value,
+              durationMinutes: durationMinutes.value,
+              slotTimes,
+            }
+          : {}),
       },
     })
 
@@ -690,7 +866,7 @@ export const useBookingStore = defineStore('booking', () => {
       const soldOut = chosenProducts.filter(
         (chosen) => (products.value.find((p) => p.id === chosen.id)?.stock ?? 0) <= 0,
       )
-      if (bookedTimes.value.includes(time)) {
+      if (slotTimes.some((t) => bookedTimes.value.includes(t))) {
         submitError.value = 'Ese horario ya no está disponible. Por favor elige otro.'
         goToStep(steps.value.indexOf('Fecha'))
       } else if (soldOut.length > 0) {
@@ -745,13 +921,16 @@ export const useBookingStore = defineStore('booking', () => {
         time: string
         status: string
         productIds?: string[]
+        slotTimes?: string[]
         customerName?: string
         customerPhone?: string
         serviceName?: string
       }
       // Solo las citas nuevas (con productIds) descontaron stock al reservarse.
       const restock = stockDeltaForStatusChange(cita.status, 'cancelada') === 1 ? (cita.productIds ?? []) : []
-      const slotRef = doc(db, 'disponibilidad', getSlotId(cita.barberoId, cita.date, cita.time))
+      // Una cita de promoción puede ocupar varios horarios: se liberan todos.
+      const slotTimes = cita.slotTimes?.length ? cita.slotTimes : [cita.time]
+      const slotRefs = slotTimes.map((t) => doc(db, 'disponibilidad', getSlotId(cita.barberoId, cita.date, t)))
 
       // Cancela la cita, devuelve el stock y libera el horario en el mismo
       // lote. Si falla (citas antiguas sin horario enlazado), se reintenta sin
@@ -788,7 +967,7 @@ export const useBookingStore = defineStore('booking', () => {
             slotReleased: attempt.slot,
           },
         })
-        if (attempt.slot) batch.update(slotRef, { status: 'cancelada' })
+        if (attempt.slot) slotRefs.forEach((slotRef) => batch.update(slotRef, { status: 'cancelada' }))
         if (attempt.stock) {
           for (const productId of restock) {
             batch.update(doc(db, 'productos', productId), { stock: increment(1), stockCitaId: citaId })
@@ -831,7 +1010,25 @@ export const useBookingStore = defineStore('booking', () => {
     barberos,
     bookableBarberos,
     serviceCategories,
+    visibleServiceCategories,
     isLoadingServices,
+    promotions,
+    activePromo,
+    isPromoApplied,
+    servicePrice,
+    promoPreviewFor,
+    selectedOfferIds,
+    chosenOffers,
+    toggleOffer,
+    appliedOffers,
+    promoGifts,
+    quantity,
+    regularPrice,
+    durationMinutes,
+    slotsNeeded,
+    isDateAllowedByPromo,
+    openWithPromo,
+    clearPromo,
     selectedBarberoSchedule,
     products,
     selectedBarberoId,

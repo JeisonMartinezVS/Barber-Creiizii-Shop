@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, defineAsyncComponent, ref } from 'vue'
 import {
+  addMinutesToTime,
   buildTimeSlots,
   formatCOP,
   formatLocalDate,
@@ -9,6 +10,7 @@ import {
   MAX_PRODUCTS_PER_BOOKING,
   useBookingStore,
 } from '../stores/booking'
+import { describeWeekdays, formatMinutes } from '../lib/promotions'
 
 const store = useBookingStore()
 
@@ -56,9 +58,18 @@ function isSameDay(a: Date, b: Date) {
 }
 
 function isDayEnabled(day: Date): boolean {
+  if (!store.isDateAllowedByPromo(day)) return false
   const daySchedule = store.selectedBarberoSchedule[day.getDay()]
   return daySchedule ? daySchedule.enabled : true
 }
+
+// Resumen de la promoción aplicada al servicio y día elegidos.
+const serviceLabel = computed(() =>
+  store.selectedService ? `${store.selectedService.name}${store.quantity > 1 ? ` x${store.quantity}` : ''}` : '',
+)
+const endTime = computed(() =>
+  store.selectedTime ? addMinutesToTime(store.selectedTime, store.slotsNeeded * 30) : '',
+)
 
 // "Elegir otra fecha" — para cuando el cliente necesita un día más allá de
 // los 14 que se ven en la rejilla rápida.
@@ -84,6 +95,10 @@ function handleCustomDateChange() {
     customDateError.value = `Puedes reservar desde hoy y hasta ${MAX_DAYS_AHEAD} días adelante.`
     return
   }
+  if (!store.isDateAllowedByPromo(picked)) {
+    customDateError.value = 'La promoción no aplica ese día. Elige otro o reserva sin promoción.'
+    return
+  }
   if (!isDayEnabled(picked)) {
     customDateError.value = `${store.selectedBarbero?.name ?? 'El barbero'} no trabaja ese día. Elige otro.`
     return
@@ -92,7 +107,9 @@ function handleCustomDateChange() {
 }
 
 const timeSlots = computed(() =>
-  buildTimeSlots(store.selectedBarberoSchedule, store.selectedDate, store.bookedTimes),
+  buildTimeSlots(store.selectedBarberoSchedule, store.selectedDate, store.bookedTimes, {
+    slotsNeeded: store.slotsNeeded,
+  }),
 )
 
 const fechaLarga = computed(() => {
@@ -255,6 +272,55 @@ async function handleCancelStored() {
             >
               {{ store.submitError }}
             </p>
+
+            <!-- Reserva con promoción (abierta desde el pop-up) -->
+            <div
+              v-if="store.activePromo && !isSpecialScreen && !store.isSubmitting"
+              class="flex items-start gap-3 rounded-xl border border-[#f2b705]/40 bg-[#f2b705]/10 px-4 py-3 mb-5"
+            >
+              <span class="w-8 h-8 rounded-lg bg-[#f2b705]/20 text-[#f2b705] flex items-center justify-center shrink-0">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                  <path d="M20.59 13.41 13.42 20.58a2 2 0 0 1-2.83 0L2 12V2h10l8.59 8.59a2 2 0 0 1 0 2.82Z" />
+                  <line x1="7" y1="7" x2="7.01" y2="7" />
+                </svg>
+              </span>
+              <div class="min-w-0 flex-1">
+                <p class="text-xs tracking-wide text-[#f2b705] font-semibold">PROMOCIÓN</p>
+                <p class="text-sm font-semibold text-white">{{ store.activePromo.title }}</p>
+                <p v-if="store.activePromo.description" class="text-xs text-white/40 mt-0.5 whitespace-pre-line">
+                  {{ store.activePromo.description }}
+                </p>
+                <!-- Ofertas: el cliente puede quitar las que no quiera -->
+                <div class="mt-2 space-y-1.5">
+                  <label
+                    v-for="offer in store.activePromo.offers"
+                    :key="offer.id"
+                    class="flex items-start gap-2 cursor-pointer select-none"
+                  >
+                    <input
+                      type="checkbox"
+                      class="mt-0.5 w-4 h-4 shrink-0 accent-[#f2b705]"
+                      :checked="store.selectedOfferIds.has(offer.id)"
+                      @change="store.toggleOffer(offer.id)"
+                    />
+                    <span class="text-xs leading-snug">
+                      <span class="text-white font-semibold">{{ offer.title }}</span>
+                      <span class="text-white/50">
+                        · {{ describeWeekdays(offer.weekdays) }}
+                        <template v-if="offer.serviceNames.length"> · {{ offer.serviceNames.join(', ') }}</template>
+                      </span>
+                    </span>
+                  </label>
+                </div>
+                <button
+                  type="button"
+                  class="text-xs text-white/40 hover:text-white/70 underline underline-offset-2 mt-1.5 transition"
+                  @click="store.clearPromo"
+                >
+                  Reservar sin promoción
+                </button>
+              </div>
+            </div>
 
             <!-- Ya tienes una cita agendada (localStorage + verificación en Firestore) -->
             <div v-if="store.showStoredBooking && store.storedBooking" class="py-6">
@@ -422,7 +488,7 @@ async function handleCancelStored() {
                 Todavía no hay servicios configurados.
               </p>
 
-              <div v-for="category in store.serviceCategories" :key="category.id" class="mb-6 last:mb-0">
+              <div v-for="category in store.visibleServiceCategories" :key="category.id" class="mb-6 last:mb-0">
                 <p class="flex items-center gap-3 text-xs tracking-widest text-primary mb-3">
                   <span class="w-6 h-px bg-primary/40"></span>
                   {{ category.title.toUpperCase() }}
@@ -453,7 +519,19 @@ async function handleCancelStored() {
                       </p>
                     </div>
                     <div class="text-right shrink-0 ml-4 self-start">
-                      <p class="text-sm font-bold text-primary">{{ formatCOP(item.price) }}</p>
+                      <template v-if="store.promoPreviewFor(item)">
+                        <p v-if="store.promoPreviewFor(item)!.quantity > 1" class="text-[11px] font-semibold text-[#f2b705]">
+                          {{ store.promoPreviewFor(item)!.quantity }} x
+                        </p>
+                        <p
+                          v-if="store.promoPreviewFor(item)!.price !== store.promoPreviewFor(item)!.regularPrice"
+                          class="text-xs text-white/30 line-through"
+                        >
+                          {{ formatCOP(store.promoPreviewFor(item)!.regularPrice) }}
+                        </p>
+                        <p class="text-sm font-bold text-[#f2b705]">{{ formatCOP(store.promoPreviewFor(item)!.price) }}</p>
+                      </template>
+                      <p v-else class="text-sm font-bold text-primary">{{ formatCOP(item.price) }}</p>
                       <p class="text-xs text-white/40">{{ item.duration }}</p>
                     </div>
                   </button>
@@ -467,13 +545,22 @@ async function handleCancelStored() {
                 v-if="store.selectedService"
                 class="flex items-center justify-between px-4 py-3 rounded-xl border border-white/10 mb-6"
               >
-                <p class="text-sm font-semibold text-white">
-                  {{ store.selectedService.name }} — {{ store.selectedService.duration }}
+                <div class="min-w-0">
+                  <p class="text-sm font-semibold text-white">
+                    {{ serviceLabel }} —
+                    {{ store.isPromoApplied ? formatMinutes(store.durationMinutes) : store.selectedService.duration }}
+                  </p>
+                  <p v-if="store.promoGifts.length" class="text-xs text-[#f2b705]/90">+ {{ store.promoGifts.join(' + ') }}</p>
+                </div>
+                <p class="text-sm font-bold shrink-0 ml-3" :class="store.isPromoApplied ? 'text-[#f2b705]' : 'text-primary'">
+                  {{ formatCOP(store.servicePrice) }}
                 </p>
-                <p class="text-sm font-bold text-primary">{{ formatCOP(store.selectedService.price) }}</p>
               </div>
 
               <p class="text-xs tracking-wide text-white/40 mb-3">ELIGE UN DÍA</p>
+              <p v-if="store.activePromo && store.chosenOffers.length" class="text-xs text-[#f2b705]/80 -mt-1 mb-3">
+                Solo se muestran los días en que aplica la promoción.
+              </p>
               <div class="grid grid-cols-7 gap-2 mb-2">
                 <button
                   v-for="day in days"
@@ -494,7 +581,7 @@ async function handleCancelStored() {
                   <span class="text-sm font-semibold">{{ day.getDate() }}</span>
                 </button>
               </div>
-              <p v-if="!isDayEnabled(days[0]!)" class="text-xs text-amber-400/80 mb-3">
+              <p v-if="!isDayEnabled(days[0]!) && store.isDateAllowedByPromo(days[0]!)" class="text-xs text-amber-400/80 mb-3">
                 {{ store.selectedBarbero?.name }} no está disponible hoy.
               </p>
 
@@ -536,6 +623,10 @@ async function handleCancelStored() {
               </div>
 
               <p class="text-xs tracking-wide text-white/40 mb-3">HORARIOS DISPONIBLES</p>
+              <p v-if="store.slotsNeeded > 1" class="text-xs text-white/50 -mt-1 mb-3">
+                Tu cita dura {{ formatMinutes(store.durationMinutes) }}: se reservan {{ store.slotsNeeded }} horarios
+                seguidos{{ store.selectedTime ? ` (${formatTime12(store.selectedTime)} a ${formatTime12(endTime)})` : '' }}.
+              </p>
               <p v-if="store.isLoadingBookedTimes" class="text-sm text-white/30 py-4 text-center">Cargando horarios...</p>
               <p v-else-if="timeSlots.length === 0" class="text-sm text-white/30 py-4 text-center">
                 No quedan horarios disponibles para este día.
@@ -569,7 +660,7 @@ async function handleCancelStored() {
                   </div>
                   <div>
                     <p class="text-xs text-white/40 mb-0.5">Servicio</p>
-                    <p class="text-sm font-semibold text-white">{{ store.selectedService?.name }}</p>
+                    <p class="text-sm font-semibold text-white">{{ serviceLabel }}</p>
                   </div>
                   <div>
                     <p class="text-xs text-white/40 mb-0.5">Fecha</p>
@@ -577,7 +668,18 @@ async function handleCancelStored() {
                   </div>
                   <div>
                     <p class="text-xs text-white/40 mb-0.5">Hora</p>
-                    <p class="text-sm font-semibold text-white">{{ formatTime12(store.selectedTime) }}</p>
+                    <p class="text-sm font-semibold text-white">
+                      {{ formatTime12(store.selectedTime) }}
+                      <span v-if="store.slotsNeeded > 1" class="font-normal text-white/50">a {{ formatTime12(endTime) }}</span>
+                    </p>
+                  </div>
+                  <div v-if="store.isPromoApplied" class="col-span-2">
+                    <p class="text-xs text-white/40 mb-0.5">Promoción</p>
+                    <p class="text-sm font-semibold text-[#f2b705]">
+                      {{ store.activePromo?.title }} — {{ formatCOP(store.servicePrice) }}
+                      <span v-if="store.promoGifts.length" class="font-normal text-white/60">+ {{ store.promoGifts.join(' + ') }}</span>
+                    </p>
+                    <p class="text-xs text-white/40">Duración: {{ formatMinutes(store.durationMinutes) }}</p>
                   </div>
                 </div>
               </div>
@@ -744,8 +846,12 @@ async function handleCancelStored() {
                 <p class="text-xs tracking-wide text-white/40 mb-3">RESUMEN DEL PEDIDO</p>
                 <div class="space-y-1.5 mb-3">
                   <div v-if="store.selectedService" class="flex items-center justify-between text-sm">
-                    <span class="text-white/70">{{ store.selectedService.name }}</span>
-                    <span class="text-white/90">{{ formatCOP(store.selectedService.price) }}</span>
+                    <span class="text-white/70">{{ serviceLabel }}</span>
+                    <span class="text-white/90">{{ formatCOP(store.servicePrice) }}</span>
+                  </div>
+                  <div v-for="gift in store.promoGifts" :key="gift" class="flex items-center justify-between text-sm">
+                    <span class="text-[#f2b705]/90">{{ gift }}</span>
+                    <span class="text-[#f2b705]/90">Gratis</span>
                   </div>
                   <div v-for="product in store.selectedProducts" :key="product.id" class="flex items-center justify-between text-sm">
                     <span class="text-white/70">{{ product.name }} x1</span>

@@ -3,7 +3,13 @@ import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { collection, doc, increment, onSnapshot, orderBy, query, where, writeBatch } from 'firebase/firestore'
 import { db } from '../config/firebase'
 import { useAuthStore } from '../stores/auth'
-import { formatLocalDate, formatTime12, stockDeltaForStatusChange, useBookingStore } from '../stores/booking'
+import {
+  addMinutesToTime,
+  formatLocalDate,
+  formatTime12,
+  stockDeltaForStatusChange,
+  useBookingStore,
+} from '../stores/booking'
 import DashboardStats from '../components/dashboard/DashboardStats.vue'
 import RescheduleModal from '../components/dashboard/RescheduleModal.vue'
 import { deleteCita, releaseSlotIfOwned, updateCitaStatus } from '../lib/citaAudit'
@@ -18,6 +24,11 @@ interface Cita {
   barberoId: string
   barberoName: string
   serviceName: string
+  promoTitle?: string
+  promoGift?: string
+  quantity?: number
+  /** Citas de promoción que ocupan varios horarios seguidos. */
+  slotTimes?: string[]
   products: Array<{ id: string; name: string; price: number }>
   productIds?: string[] // solo en citas que descontaron stock al reservarse
   total: number
@@ -367,11 +378,20 @@ function refresh() {
               <div class="flex items-center gap-4">
                 <div class="text-center w-16 shrink-0">
                   <p class="text-[#4a8fe7] font-bold text-sm whitespace-nowrap">{{ formatTime12(cita.time) }}</p>
+                  <p v-if="(cita.slotTimes?.length ?? 0) > 1" class="text-white/40 text-[11px] whitespace-nowrap">
+                    a {{ formatTime12(addMinutesToTime(cita.time, cita.slotTimes!.length * 30)) }}
+                  </p>
                   <p class="text-white/30 text-xs">{{ WEEKDAY_SHORT[cita.dateTime.toDate().getDay()] }}</p>
                 </div>
                 <div class="min-w-0">
                   <p class="text-sm font-semibold text-white truncate">{{ cita.customerName }}</p>
-                  <p class="text-xs text-white/50 truncate">{{ cita.serviceName }} — {{ cita.barberoName }}</p>
+                  <p class="text-xs text-white/50 truncate">
+                    {{ cita.serviceName }}<template v-if="(cita.quantity ?? 1) > 1"> x{{ cita.quantity }}</template> —
+                    {{ cita.barberoName }}
+                  </p>
+                  <p v-if="cita.promoTitle" class="text-xs text-[#f2b705] truncate">
+                    Promo: {{ cita.promoTitle }}<template v-if="cita.promoGift"> · {{ cita.promoGift }}</template>
+                  </p>
                   <p class="text-xs text-white/30">{{ cita.customerPhone }}</p>
                 </div>
               </div>

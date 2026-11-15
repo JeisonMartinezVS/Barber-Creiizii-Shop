@@ -70,6 +70,12 @@ const routes = [
         meta: { adminOnly: true },
       },
       { path: 'cortes', name: 'cortes', component: () => import('../Admin/CutsView.vue'), meta: { adminOnly: true } },
+      {
+        path: 'promociones',
+        name: 'promociones',
+        component: () => import('../Admin/PromotionsView.vue'),
+        meta: { adminOnly: true },
+      },
       { path: 'horarios', name: 'horarios', component: () => import('../Admin/TimeView.vue') },
     ],
   },

@@ -118,6 +118,61 @@ service cloud.firestore {
       allow write: if isAdmin();
     }
 
+    // ---- Promociones (Admin → Promociones) ---------------------------------
+    // Públicas para leer (pop-up de la web). La imagen va dentro del documento
+    // como data URL comprimida (Spark no incluye Storage).
+    function promoPath(promoId) {
+      return /databases/$(database)/documents/promociones/$(promoId);
+    }
+
+    function isValidPromo(d) {
+      return d.keys().hasOnly(['title', 'description', 'imageUrl', 'active', 'showPopup',
+                               'startDate', 'endDate', 'offers', 'createdAt', 'updatedAt'])
+        && isShortString(d.title, 2, 80)
+        && d.description is string && d.description.size() <= 500
+        && d.imageUrl is string && d.imageUrl.size() <= 900000
+        && d.active is bool && d.showPopup is bool
+        && d.startDate is string && d.endDate is string
+        // Cada oferta: días, servicios, cantidad, precio, obsequio y su tiempo.
+        && d.offers is list && d.offers.size() >= 1 && d.offers.size() <= 6;
+    }
+
+    match /promociones/{promoId} {
+      allow read: if true;
+      allow create, update: if isAdmin() && isValidPromo(request.resource.data);
+      allow delete: if isAdmin();
+    }
+
+    // Una cita con promoción debe usar una promoción activa y, si su oferta
+    // principal tiene precio especial, ese mismo precio y esa cantidad.
+    function hasValidPromo(d) {
+      return !('promoId' in d)
+        || (isShortString(d.promoId, 1, 128)
+            && exists(promoPath(d.promoId))
+            && get(promoPath(d.promoId)).data.active == true
+            && d.promoOfferIndex is int
+            && (d.promoOfferIndex == -1
+                || (d.promoOfferIndex >= 0
+                    && d.promoOfferIndex < get(promoPath(d.promoId)).data.offers.size()
+                    && d.quantity == get(promoPath(d.promoId)).data.offers[d.promoOfferIndex].get('quantity', 1)
+                    && (get(promoPath(d.promoId)).data.offers[d.promoOfferIndex].get('promoPrice', null) == null
+                        || d.servicePrice == get(promoPath(d.promoId)).data.offers[d.promoOfferIndex].promoPrice)))
+            && isShortString(d.promoTitle, 1, 80)
+            && d.promoGift is string && d.promoGift.size() <= 200
+            && d.regularPrice is number && d.regularPrice >= 0 && d.regularPrice <= 20000000);
+    }
+
+    // Citas de más de 30 min (promociones) ocupan varios horarios seguidos:
+    // slotTimes empieza en la hora de la cita.
+    function hasValidDuration(d) {
+      return (!('slotTimes' in d)
+              || (d.slotTimes is list && d.slotTimes.size() >= 1 && d.slotTimes.size() <= 6
+                  && d.slotTimes[0] == d.time))
+        && (!('quantity' in d) || (d.quantity is int && d.quantity >= 1 && d.quantity <= 4))
+        && (!('durationMinutes' in d)
+            || (d.durationMinutes is int && d.durationMinutes >= 1 && d.durationMinutes <= 360));
+    }
+
     match /productos/{productoId} {
       allow read: if true;
       allow create, delete: if isAdmin();
@@ -174,8 +229,12 @@ service cloud.firestore {
           'barberoId', 'barberoName', 'serviceId', 'serviceName', 'serviceDuration',
           'servicePrice', 'products', 'productIds', 'total', 'dateTime', 'date', 'time',
           'customerName', 'customerPhone', 'status', 'createdAt',
-          'privacyConsent', 'privacyPolicyVersion'])
+          'privacyConsent', 'privacyPolicyVersion',
+          'promoId', 'promoTitle', 'promoGift', 'promoOfferIndex', 'regularPrice',
+          'quantity', 'durationMinutes', 'slotTimes'])
         && d.status == 'pendiente'
+        && hasValidPromo(d)
+        && hasValidDuration(d)
         && isShortString(d.customerName, 2, 80)
         && d.customerPhone is string && d.customerPhone.matches('^[0-9+() -]{7,20}$')
         && isShortString(d.barberoId, 1, 128)
@@ -236,7 +295,8 @@ service cloud.firestore {
         && existsAfter(cita)
         && getAfter(cita).data.barberoId == d.barberoId
         && getAfter(cita).data.date == d.date
-        && getAfter(cita).data.time == d.time;
+        && (getAfter(cita).data.time == d.time
+            || d.time in getAfter(cita).data.get('slotTimes', []));
     }
 
     function isReleasedByCancelledCita() {
@@ -257,7 +317,8 @@ service cloud.firestore {
             || !existsAfter(citaPath(citaId))
             || getAfter(citaPath(citaId)).data.status == 'cancelada'
             || getAfter(citaPath(citaId)).data.date != resource.data.date
-            || getAfter(citaPath(citaId)).data.time != resource.data.time);
+            || (getAfter(citaPath(citaId)).data.time != resource.data.time
+                && !(resource.data.time in getAfter(citaPath(citaId)).data.get('slotTimes', []))));
     }
 
     match /disponibilidad/{slotId} {
@@ -283,7 +344,7 @@ service cloud.firestore {
           'changes', 'data'])
         && d.at == request.time
         && d.action is string && d.action.matches('^[a-z_]{2,20}[.][a-z_]{2,30}$')
-        && d.category in ['cita', 'cliente', 'empleado', 'producto', 'servicio', 'horario', 'venta', 'sesion']
+        && d.category in ['cita', 'cliente', 'empleado', 'producto', 'servicio', 'promocion', 'horario', 'venta', 'sesion']
         && isShortString(d.summary, 1, 500)
         && d.source in ['web', 'panel']
         && d.userAgent is string && d.userAgent.size() <= 300

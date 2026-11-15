@@ -3,11 +3,12 @@ import { computed, onMounted, ref } from 'vue'
 import { doc, Timestamp, writeBatch } from 'firebase/firestore'
 import { db } from '../../config/firebase'
 import { addAudit, citaRefs } from '../../lib/audit'
-import { isSlotTaken, releaseSlotIfOwned } from '../../lib/citaAudit'
+import { citaSlotTimes, isSlotTaken, releaseSlotIfOwned } from '../../lib/citaAudit'
 import { useAuthStore } from '../../stores/auth'
 import {
   buildTimeSlots,
   combineDateAndTime,
+  consecutiveSlots,
   formatTime12,
   getSlotId,
   loadBarberoSchedule,
@@ -29,6 +30,8 @@ const props = defineProps<{
     serviceName: string
     date: string // "YYYY-MM-DD"
     time: string
+    /** Citas de promoción que ocupan varios horarios seguidos. */
+    slotTimes?: string[]
     dateTime: { toDate: () => Date }
   }
 }>()
@@ -45,6 +48,9 @@ const newTime = ref('')
 const error = ref('')
 
 const day = computed(() => props.cita.dateTime.toDate())
+// Una cita de promoción de 60 min se mueve con sus 2 horarios.
+const ownTimes = computed(() => citaSlotTimes(props.cita))
+const slotsNeeded = computed(() => ownTimes.value.length)
 
 async function loadSlots() {
   isLoading.value = true
@@ -55,9 +61,13 @@ async function loadSlots() {
     ])
     // allowPast: si el cliente ya se atendió, la hora nueva puede ser una que
     // ya pasó hoy.
-    slots.value = buildTimeSlots(schedule, day.value, booked, { allowPast: true }).filter(
-      (t) => t !== props.cita.time,
-    )
+    // Los horarios propios de la cita cuentan como libres (se puede correr
+    // media hora aunque se solape con la hora actual).
+    const bookedByOthers = booked.filter((t) => !ownTimes.value.includes(t))
+    slots.value = buildTimeSlots(schedule, day.value, bookedByOthers, {
+      allowPast: true,
+      slotsNeeded: slotsNeeded.value,
+    }).filter((t) => t !== props.cita.time)
   } catch (err) {
     console.error('No se pudieron cargar los horarios libres', err)
     error.value = 'No se pudieron cargar los horarios libres. Intenta de nuevo.'
@@ -80,25 +90,31 @@ async function save() {
   try {
     // Nunca se pisa un horario que ya es de otra cita (alguien pudo tomarlo
     // mientras el modal estaba abierto).
-    if (await isSlotTaken(cita.barberoId, cita.date, time, cita.id)) {
+    const newTimes = consecutiveSlots(time, slotsNeeded.value)
+    const taken = await Promise.all(newTimes.map((t) => isSlotTaken(cita.barberoId, cita.date, t, cita.id)))
+    if (taken.some(Boolean)) {
       newTime.value = ''
       error.value = 'Ese horario se acaba de ocupar. Elige otro.'
       await loadSlots()
       return
     }
     const batch = writeBatch(db)
-    batch.set(doc(db, 'disponibilidad', getSlotId(cita.barberoId, cita.date, time)), {
-      barberoId: cita.barberoId,
-      date: cita.date,
-      time,
-      status: 'pendiente',
-      citaId: cita.id,
-    })
-    // La hora anterior solo se libera si todavía es de esta cita.
-    const oldSlotReleased = await releaseSlotIfOwned(batch, cita)
+    // Se ocupan los horarios nuevos que la cita todavía no tenía...
+    for (const t of newTimes.filter((t) => !ownTimes.value.includes(t))) {
+      batch.set(doc(db, 'disponibilidad', getSlotId(cita.barberoId, cita.date, t)), {
+        barberoId: cita.barberoId,
+        date: cita.date,
+        time: t,
+        status: 'pendiente',
+        citaId: cita.id,
+      })
+    }
+    // ...y se liberan los anteriores que ya no usa (solo si siguen siendo suyos).
+    const oldSlotReleased = await releaseSlotIfOwned(batch, cita, newTimes)
     batch.update(doc(db, 'citas', cita.id), {
       time,
       dateTime: Timestamp.fromDate(combineDateAndTime(day.value, time)),
+      ...(cita.slotTimes?.length ? { slotTimes: newTimes } : {}),
     })
     addAudit(batch, authStore.auditActor, {
       action: 'cita.hora',

@@ -23,6 +23,7 @@ interface Cita {
   customerPhone: string
   serviceName: string
   productIds: string[] // solo en citas que descontaron stock al reservarse
+  slotTimes?: string[] // citas de promoción que ocupan varios horarios
 }
 
 // 'todos' solo existe para el admin — un empleado siempre ve lo suyo.
@@ -63,6 +64,7 @@ function subscribe() {
           customerPhone?: string
           serviceName?: string
           productIds?: string[]
+          slotTimes?: string[]
         }
         const date = data.dateTime ? formatLocalDate(data.dateTime.toDate()) : (data.date ?? '')
         const time = data.time ?? (data.dateTime ? data.dateTime.toDate().toTimeString().slice(0, 5) : '')
@@ -77,6 +79,7 @@ function subscribe() {
           customerPhone: data.customerPhone ?? '',
           serviceName: data.serviceName ?? '',
           productIds: data.productIds ?? [],
+          slotTimes: data.slotTimes,
         }
       })
       isLoading.value = false

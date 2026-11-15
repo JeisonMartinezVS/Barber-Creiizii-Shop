@@ -11,7 +11,16 @@ import { db } from '../config/firebase'
 // Este archivo no importa el store de auth a propósito: la web pública lo usa
 // para registrar reservas y cancelaciones sin descargar Firebase Auth.
 
-export type AuditCategory = 'cita' | 'cliente' | 'empleado' | 'producto' | 'servicio' | 'horario' | 'venta' | 'sesion'
+export type AuditCategory =
+  | 'cita'
+  | 'cliente'
+  | 'empleado'
+  | 'producto'
+  | 'servicio'
+  | 'promocion'
+  | 'horario'
+  | 'venta'
+  | 'sesion'
 
 export interface AuditActor {
   actorType: 'cliente' | 'personal'

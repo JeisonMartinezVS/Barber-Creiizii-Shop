@@ -16,6 +16,7 @@ export interface AuditableCita {
   customerName?: string
   customerPhone?: string
   serviceName?: string
+  slotTimes?: string[]
 }
 
 function describe(cita: AuditableCita) {
@@ -32,22 +33,38 @@ function citaData(cita: AuditableCita) {
 }
 
 /**
- * Libera el horario de la cita dentro del lote, SOLO si el horario todavía es
- * de esa cita. Un horario cancelado se puede volver a reservar: si otra
- * persona ya lo tomó, liberarlo le quitaría el horario a ella y permitiría una
- * reserva doble. Devuelve si se liberó.
+ * Horarios ("HH:MM") que ocupa una cita. Las de promoción con más duración
+ * (p. ej. 2 cortes = 60 min) ocupan varios horarios seguidos en `slotTimes`.
+ */
+export function citaSlotTimes(cita: { time: string; slotTimes?: string[] }): string[] {
+  return Array.isArray(cita.slotTimes) && cita.slotTimes.length > 0 ? cita.slotTimes : [cita.time]
+}
+
+/**
+ * Libera los horarios de la cita dentro del lote, SOLO los que todavía son de
+ * esa cita. Un horario cancelado se puede volver a reservar: si otra persona ya
+ * lo tomó, liberarlo le quitaría el horario a ella y permitiría una reserva
+ * doble. `keepTimes` no se tocan (al mover la cita a una hora que se solapa).
+ * Devuelve si se liberó alguno.
  */
 export async function releaseSlotIfOwned(
   batch: WriteBatch,
-  cita: Pick<AuditableCita, 'id' | 'barberoId' | 'date' | 'time'>,
+  cita: Pick<AuditableCita, 'id' | 'barberoId' | 'date' | 'time'> & { slotTimes?: string[] },
+  keepTimes: string[] = [],
 ): Promise<boolean> {
-  const ref = doc(db, 'disponibilidad', getSlotId(cita.barberoId, cita.date, cita.time))
-  const snap = await getDoc(ref)
-  if (!snap.exists()) return false
-  const slot = snap.data() as { citaId?: string; status?: string }
-  if (slot.citaId !== cita.id || slot.status === 'cancelada') return false
-  batch.update(ref, { status: 'cancelada' })
-  return true
+  const times = citaSlotTimes(cita).filter((t) => !keepTimes.includes(t))
+  const snaps = await Promise.all(
+    times.map((time) => getDoc(doc(db, 'disponibilidad', getSlotId(cita.barberoId, cita.date, time)))),
+  )
+  let released = false
+  for (const snap of snaps) {
+    if (!snap.exists()) continue
+    const slot = snap.data() as { citaId?: string; status?: string }
+    if (slot.citaId !== cita.id || slot.status === 'cancelada') continue
+    batch.update(snap.ref, { status: 'cancelada' })
+    released = true
+  }
+  return released
 }
 
 /** true si ese horario ya lo ocupa una cita activa (distinta de `exceptCitaId`). */
