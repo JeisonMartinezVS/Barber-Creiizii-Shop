@@ -181,12 +181,17 @@ service cloud.firestore {
 
     match /empleados/{empleadoId} {
       allow read: if true;
+      // scheduleOverrides: días especiales (festivos, vacaciones, horario
+      // distinto en una fecha concreta) que reemplazan el horario semanal.
       allow write: if isAdmin()
                    || (isStaff()
                        && request.auth.uid == empleadoId
-                       && onlyChanges(['schedule'])
+                       && onlyChanges(['schedule', 'scheduleOverrides'])
                        && request.resource.data.schedule is list
-                       && request.resource.data.schedule.size() == 7);
+                       && request.resource.data.schedule.size() == 7
+                       && (!('scheduleOverrides' in request.resource.data)
+                           || (request.resource.data.scheduleOverrides is list
+                               && request.resource.data.scheduleOverrides.size() <= 120)));
     }
 
     // Ventas directas de productos (sin cita), registradas desde Productos.

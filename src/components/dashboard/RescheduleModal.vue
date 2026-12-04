@@ -55,7 +55,7 @@ const slotsNeeded = computed(() => ownTimes.value.length)
 async function loadSlots() {
   isLoading.value = true
   try {
-    const [schedule, booked] = await Promise.all([
+    const [{ schedule, overrides }, booked] = await Promise.all([
       loadBarberoSchedule(props.cita.barberoId),
       loadBookedTimes(props.cita.barberoId, props.cita.date),
     ])
@@ -67,6 +67,7 @@ async function loadSlots() {
     slots.value = buildTimeSlots(schedule, day.value, bookedByOthers, {
       allowPast: true,
       slotsNeeded: slotsNeeded.value,
+      overrides,
     }).filter((t) => t !== props.cita.time)
   } catch (err) {
     console.error('No se pudieron cargar los horarios libres', err)

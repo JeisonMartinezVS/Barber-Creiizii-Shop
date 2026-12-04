@@ -3,6 +3,7 @@ import { computed, defineAsyncComponent, ref } from 'vue'
 import {
   addMinutesToTime,
   buildTimeSlots,
+  dayScheduleFor,
   formatCOP,
   formatLocalDate,
   formatTime12,
@@ -59,7 +60,7 @@ function isSameDay(a: Date, b: Date) {
 
 function isDayEnabled(day: Date): boolean {
   if (!store.isDateAllowedByPromo(day)) return false
-  const daySchedule = store.selectedBarberoSchedule[day.getDay()]
+  const daySchedule = dayScheduleFor(store.selectedBarberoSchedule, day, store.selectedBarberoOverrides)
   return daySchedule ? daySchedule.enabled : true
 }
 
@@ -109,6 +110,7 @@ function handleCustomDateChange() {
 const timeSlots = computed(() =>
   buildTimeSlots(store.selectedBarberoSchedule, store.selectedDate, store.bookedTimes, {
     slotsNeeded: store.slotsNeeded,
+    overrides: store.selectedBarberoOverrides,
   }),
 )
 

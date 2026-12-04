@@ -96,6 +96,50 @@ export function defaultSchedule(): DaySchedule[] {
   return WEEKDAY_LABELS.map((label) => ({ label, enabled: true, start: '10:00', end: '21:00' }))
 }
 
+/**
+ * Día especial: reemplaza el horario semanal en una fecha concreta (festivo,
+ * vacaciones, un sábado que se trabaja hasta más tarde...).
+ */
+export interface ScheduleOverride {
+  date: string // "YYYY-MM-DD"
+  enabled: boolean
+  start: string // "HH:MM"
+  end: string
+  note: string
+}
+
+/** Máximo de días especiales guardados por barbero (los pasados se limpian al guardar). */
+export const MAX_SCHEDULE_OVERRIDES = 120
+
+export function parseOverrides(raw: unknown): ScheduleOverride[] {
+  if (!Array.isArray(raw)) return []
+  return raw
+    .filter((o): o is Record<string, unknown> => !!o && typeof o === 'object')
+    .filter((o) => typeof o.date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(o.date))
+    .map((o) => ({
+      date: o.date as string,
+      enabled: o.enabled === true,
+      start: typeof o.start === 'string' ? o.start : '10:00',
+      end: typeof o.end === 'string' ? o.end : '21:00',
+      note: typeof o.note === 'string' ? o.note : '',
+    }))
+    .sort((a, b) => a.date.localeCompare(b.date))
+}
+
+/** Horario que aplica en una fecha: el día especial si existe, si no el semanal. */
+export function dayScheduleFor(
+  schedule: DaySchedule[],
+  date: Date,
+  overrides: ScheduleOverride[] = [],
+): DaySchedule | undefined {
+  const dateStr = formatLocalDate(date)
+  const special = overrides.find((o) => o.date === dateStr)
+  if (special) {
+    return { label: WEEKDAY_LABELS[date.getDay()]!, enabled: special.enabled, start: special.start, end: special.end }
+  }
+  return schedule[date.getDay()]
+}
+
 export interface StoredBooking {
   citaId: string
   customerName: string
@@ -147,10 +191,10 @@ export function buildTimeSlots(
   schedule: DaySchedule[],
   date: Date | null,
   bookedTimes: string[],
-  options: { allowPast?: boolean; slotsNeeded?: number } = {},
+  options: { allowPast?: boolean; slotsNeeded?: number; overrides?: ScheduleOverride[] } = {},
 ): string[] {
   if (!date) return []
-  const daySchedule = schedule[date.getDay()]
+  const daySchedule = dayScheduleFor(schedule, date, options.overrides)
   if (!daySchedule || !daySchedule.enabled) return []
 
   const [startH = 10, startM = 0] = daySchedule.start.split(':').map(Number)
@@ -194,11 +238,16 @@ export function addMinutesToTime(time: string, minutes: number): string {
   return `${String(Math.floor(total / 60) % 24).padStart(2, '0')}:${String(total % 60).padStart(2, '0')}`
 }
 
-/** Horario semanal del barbero (o el de por defecto si no tiene uno). */
-export async function loadBarberoSchedule(barberoId: string): Promise<DaySchedule[]> {
+/** Horario semanal del barbero (o el de por defecto si no tiene uno) y sus días especiales. */
+export async function loadBarberoSchedule(
+  barberoId: string,
+): Promise<{ schedule: DaySchedule[]; overrides: ScheduleOverride[] }> {
   const snap = await getDoc(doc(db, 'empleados', barberoId))
-  const data = snap.exists() ? (snap.data() as { schedule?: DaySchedule[] }) : undefined
-  return Array.isArray(data?.schedule) && data.schedule.length === 7 ? data.schedule : defaultSchedule()
+  const data = snap.exists() ? (snap.data() as { schedule?: DaySchedule[]; scheduleOverrides?: unknown }) : undefined
+  return {
+    schedule: Array.isArray(data?.schedule) && data.schedule.length === 7 ? data.schedule : defaultSchedule(),
+    overrides: parseOverrides(data?.scheduleOverrides),
+  }
 }
 
 /** Horas ya ocupadas ("HH:MM") de un barbero en una fecha "YYYY-MM-DD". */
@@ -574,13 +623,17 @@ export const useBookingStore = defineStore('booking', () => {
 
   // El horario SÍ sigue siendo propio de cada barbero — esto no cambió.
   const selectedBarberoSchedule = ref<DaySchedule[]>(defaultSchedule())
+  const selectedBarberoOverrides = ref<ScheduleOverride[]>([])
 
   async function fetchScheduleForBarbero(barberoId: string) {
     try {
-      selectedBarberoSchedule.value = await loadBarberoSchedule(barberoId)
+      const { schedule, overrides } = await loadBarberoSchedule(barberoId)
+      selectedBarberoSchedule.value = schedule
+      selectedBarberoOverrides.value = overrides
     } catch (err) {
       console.error('No se pudo cargar el horario del barbero', err)
       selectedBarberoSchedule.value = defaultSchedule()
+      selectedBarberoOverrides.value = []
     }
   }
 
@@ -668,6 +721,7 @@ export const useBookingStore = defineStore('booking', () => {
     selectedTime.value = null
     selectedProductIds.value = new Set()
     selectedBarberoSchedule.value = defaultSchedule()
+    selectedBarberoOverrides.value = []
     bookedTimes.value = []
     customer.name = savedCustomer.value?.name ?? ''
     customer.phone = savedCustomer.value?.phone ?? ''
@@ -1030,6 +1084,7 @@ export const useBookingStore = defineStore('booking', () => {
     openWithPromo,
     clearPromo,
     selectedBarberoSchedule,
+    selectedBarberoOverrides,
     products,
     selectedBarberoId,
     selectedServiceId,

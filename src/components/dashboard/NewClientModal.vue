@@ -18,6 +18,7 @@ import { useAuthStore } from '../../stores/auth'
 import {
   buildTimeSlots,
   combineDateAndTime,
+  dayScheduleFor,
   defaultSchedule,
   formatCOP,
   formatLocalDate,
@@ -30,6 +31,7 @@ import {
   normalizePhone,
   useBookingStore,
   type DaySchedule,
+  type ScheduleOverride,
 } from '../../stores/booking'
 
 // Registra un cliente desde el panel y, opcionalmente, le agenda una cita con
@@ -118,6 +120,7 @@ const selectedService = computed(() => bookingStore.allServices.find((s) => s.id
 
 // --- Disponibilidad ---------------------------------------------------------
 const schedule = ref<DaySchedule[]>(defaultSchedule())
+const overrides = ref<ScheduleOverride[]>([])
 const bookedTimes = ref<string[]>([])
 const isLoadingSlots = ref(false)
 
@@ -125,9 +128,12 @@ watch(
   () => form.barberoId,
   async (id) => {
     schedule.value = defaultSchedule()
+    overrides.value = []
     if (!id) return
     try {
-      schedule.value = await loadBarberoSchedule(id)
+      const loaded = await loadBarberoSchedule(id)
+      schedule.value = loaded.schedule
+      overrides.value = loaded.overrides
     } catch (err) {
       console.error('No se pudo cargar el horario del barbero', err)
     }
@@ -155,13 +161,16 @@ watch([() => form.barberoId, () => form.date], () => {
 
 const dayDisabled = computed(() => {
   if (!selectedDate.value) return false
-  const day = schedule.value[selectedDate.value.getDay()]
+  const day = dayScheduleFor(schedule.value, selectedDate.value, overrides.value)
   return !!day && !day.enabled
 })
 // A diferencia del modal público, aquí se ofrecen también las horas que ya
 // pasaron, siempre que nadie las haya tomado.
 const timeSlots = computed(() =>
-  buildTimeSlots(schedule.value, selectedDate.value, bookedTimes.value, { allowPast: true }),
+  buildTimeSlots(schedule.value, selectedDate.value, bookedTimes.value, {
+    allowPast: true,
+    overrides: overrides.value,
+  }),
 )
 
 // --- Guardar ----------------------------------------------------------------
